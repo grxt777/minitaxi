@@ -240,7 +240,7 @@ export class GameEngine {
             else if (driver.state === 'FETCHING' || driver.state === 'DRIVING') {
                 if(driver.currentTrip && driver.currentTrip.path) {
                     const path = driver.currentTrip.path;
-                    const speed = 0.0015; // Increased speed slightly to feel snappier: ~54km/h map units
+                    const speed = 0.0001; // Decreased speed so trips last ~3 minutes
                     
                     let moved = speed * dt;
                     while(moved > 0 && driver.currentTrip.pathIndex < path.length - 1) {
