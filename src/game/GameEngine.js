@@ -182,9 +182,8 @@ export class GameEngine {
         }
     }
 
-    // INTERNAL MANHATTAN ROUTER - GUARANTEED ROUTES, NO API NEEDED
-    // Matches the 29-degree angle of NY streets!
-    getManhattanRoute(lat1, lng1, lat2, lng2) {
+    // OFFLINE ROAD GRID ROUTER - Generates route points strictly along avenues and streets
+    getGridRoute(lat1, lng1, lat2, lng2) {
         const theta = -29 * (Math.PI / 180);
         const cos = Math.cos(theta), sin = Math.sin(theta);
         const pivotLat = 40.75, pivotLng = -73.98;
@@ -199,13 +198,68 @@ export class GameEngine {
             return { lat: pivotLat + (y / lat2y), lng: pivotLng + (x / lng2x) };
         }
 
-        let p1 = project(lat1, lng1), p2 = project(lat2, lng2);
-        
-        // Add jitter to make routes look natural
-        let mid = Math.random() > 0.5 ? {rx: p2.rx, ry: p1.ry} : {rx: p1.rx, ry: p2.ry};
-        let midLatLng = unproject(mid.rx, mid.ry);
+        const p1 = project(lat1, lng1);
+        const p2 = project(lat2, lng2);
 
-        return [ [lat1, lng1], [midLatLng.lat, midLatLng.lng], [lat2, lng2] ];
+        // Snap coordinates to Manhattan grid system
+        const offset_x = 25;
+        const offset_y = 42;
+        const step_x = 270; // Avenue spacing in meters
+        const step_y = 80;  // Street spacing in meters
+
+        const snap = (p) => ({
+            rx: Math.round((p.rx - offset_x) / step_x) * step_x + offset_x,
+            ry: Math.round((p.ry - offset_y) / step_y) * step_y + offset_y
+        });
+
+        const s1 = snap(p1);
+        const s2 = snap(p2);
+
+        const route = [];
+        
+        // Start from exact current position
+        route.push([lat1, lng1]);
+
+        // 1. Move along Avenue (change ry to match destination street intersection)
+        let curY = s1.ry;
+        const dirY = Math.sign(s2.ry - s1.ry);
+        if (dirY !== 0) {
+            while (Math.abs(s2.ry - curY) > 1) {
+                curY += dirY * step_y;
+                const pt = unproject(s1.rx, curY);
+                route.push([pt.lat, pt.lng]);
+            }
+        }
+
+        // 2. Move along Street (change rx to match destination avenue)
+        let curX = s1.rx;
+        const dirX = Math.sign(s2.rx - s1.rx);
+        if (dirX !== 0) {
+            while (Math.abs(s2.rx - curX) > 1) {
+                curX += dirX * step_x;
+                const pt = unproject(curX, s2.ry);
+                route.push([pt.lat, pt.lng]);
+            }
+        }
+
+        // End at exact destination position
+        route.push([lat2, lng2]);
+
+        // Deduplicate consecutive identical coordinates
+        const cleanRoute = [];
+        for (let i = 0; i < route.length; i++) {
+            if (i === 0) {
+                cleanRoute.push(route[i]);
+            } else {
+                const prev = cleanRoute[cleanRoute.length - 1];
+                const curr = route[i];
+                if (Math.hypot(curr[0] - prev[0], curr[1] - prev[1]) > 0.00001) {
+                    cleanRoute.push(curr);
+                }
+            }
+        }
+
+        return cleanRoute;
     }
 
     // REAL ROAD ROUTER (OSRM API) - Fetches real street geometry dynamically
@@ -249,7 +303,7 @@ export class GameEngine {
                 }
             }
         } catch (e) {
-            console.warn("Could not fetch real road routes from OSRM, keeping Manhattan grid fallback:", e);
+            console.warn("Could not fetch real road routes from OSRM, keeping grid route fallback:", e);
         }
     }
 
@@ -261,19 +315,44 @@ export class GameEngine {
             if (driver.state === 'IDLE') {
                 const rangeLat = 0.02; 
                 const rangeLng = 0.025; 
-                let pLat = driver.lat + (Math.random() - 0.5) * rangeLat;
-                let pLng = driver.lng + (Math.random() - 0.5) * rangeLng;
-                let dLat = pLat + (Math.random() - 0.5) * rangeLat;
-                let dLng = pLng + (Math.random() - 0.5) * rangeLng;
-                
-                // Constrain to NY Box
-                pLat = Math.max(MIN_LAT, Math.min(MAX_LAT, pLat)); 
-                pLng = Math.max(MIN_LNG, Math.min(MAX_LNG, pLng));
-                dLat = Math.max(MIN_LAT, Math.min(MAX_LAT, dLat)); 
-                dLng = Math.max(MIN_LNG, Math.min(MAX_LNG, dLng));
 
-                const path1 = this.getManhattanRoute(driver.lat, driver.lng, pLat, pLng);
-                const path2 = this.getManhattanRoute(pLat, pLng, dLat, dLng);
+                // Geometry conversion helpers
+                const theta = -29 * (Math.PI / 180);
+                const cos = Math.cos(theta), sin = Math.sin(theta);
+                const pivotLat = 40.75, pivotLng = -73.98;
+                const lat2y = 111132, lng2x = 111132 * Math.cos(pivotLat * Math.PI / 180);
+
+                const project = (lat, lng) => {
+                    let y = (lat - pivotLat) * lat2y, x = (lng - pivotLng) * lng2x;
+                    return { rx: x * cos - y * sin, ry: x * sin + y * cos };
+                };
+                const unproject = (rx, ry) => {
+                    let x = rx * cos + ry * sin, y = -rx * sin + ry * cos;
+                    return { lat: pivotLat + (y / lat2y), lng: pivotLng + (x / lng2x) };
+                };
+                const snap = (p) => ({
+                    rx: Math.round((p.rx - 25) / 270) * 270 + 25,
+                    ry: Math.round((p.ry - 42) / 80) * 80 + 42
+                });
+
+                // Generate random point for passenger on the road grid
+                let pLatRaw = driver.lat + (Math.random() - 0.5) * rangeLat;
+                let pLngRaw = driver.lng + (Math.random() - 0.5) * rangeLng;
+                let pProj = snap(project(pLatRaw, pLngRaw));
+                let pLatLng = unproject(pProj.rx, pProj.ry);
+                let pLat = Math.max(MIN_LAT, Math.min(MAX_LAT, pLatLng.lat));
+                let pLng = Math.max(MIN_LNG, Math.min(MAX_LNG, pLatLng.lng));
+
+                // Generate random point for destination on the road grid
+                let dLatRaw = pLat + (Math.random() - 0.5) * rangeLat;
+                let dLngRaw = pLng + (Math.random() - 0.5) * rangeLng;
+                let dProj = snap(project(dLatRaw, dLngRaw));
+                let dLatLng = unproject(dProj.rx, dProj.ry);
+                let dLat = Math.max(MIN_LAT, Math.min(MAX_LAT, dLatLng.lat));
+                let dLng = Math.max(MIN_LNG, Math.min(MAX_LNG, dLatLng.lng));
+
+                const path1 = this.getGridRoute(driver.lat, driver.lng, pLat, pLng);
+                const path2 = this.getGridRoute(pLat, pLng, dLat, dLng);
 
                 driver.currentTrip = {
                     sLat: driver.lat, sLng: driver.lng, pLat, pLng, dLat, dLng,
