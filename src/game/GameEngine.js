@@ -208,6 +208,51 @@ export class GameEngine {
         return [ [lat1, lng1], [midLatLng.lat, midLatLng.lng], [lat2, lng2] ];
     }
 
+    // REAL ROAD ROUTER (OSRM API) - Fetches real street geometry dynamically
+    async loadRealRoute(driverId) {
+        const driver = this.db.drivers.find(d => d.id === driverId);
+        if (!driver || !driver.currentTrip) return;
+        const trip = driver.currentTrip;
+
+        try {
+            // Segment 1: current taxi location -> passenger pickup point
+            const url1 = `https://router.project-osrm.org/route/v1/driving/${driver.lng},${driver.lat};${trip.pLng},${trip.pLat}?overview=full&geometries=geojson`;
+            const res1 = await fetch(url1);
+            if (!res1.ok) throw new Error('OSRM segment1 fetch failed');
+            const data1 = await res1.json();
+
+            // Segment 2: passenger pickup point -> destination point
+            const url2 = `https://router.project-osrm.org/route/v1/driving/${trip.pLng},${trip.pLat};${trip.dLng},${trip.dLat}?overview=full&geometries=geojson`;
+            const res2 = await fetch(url2);
+            if (!res2.ok) throw new Error('OSRM segment2 fetch failed');
+            const data2 = await res2.json();
+
+            // Double check if driver is still on the same fetching trip
+            const activeDriver = this.db.drivers.find(d => d.id === driverId);
+            if (activeDriver && activeDriver.currentTrip && activeDriver.state === 'FETCHING') {
+                let updated = false;
+                if (data1.routes && data1.routes.length > 0) {
+                    const coords1 = data1.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
+                    activeDriver.currentTrip.path = coords1;
+                    activeDriver.currentTrip.pathIndex = 0;
+                    activeDriver.currentTrip.segmentProgress = 0;
+                    updated = true;
+                }
+                if (data2.routes && data2.routes.length > 0) {
+                    const coords2 = data2.routes[0].geometry.coordinates.map(c => [c[1], c[0]]);
+                    activeDriver.currentTrip.destPath = coords2;
+                    updated = true;
+                }
+                if (updated) {
+                    this.forceUIRedraw = true;
+                    this.save();
+                }
+            }
+        } catch (e) {
+            console.warn("Could not fetch real road routes from OSRM, keeping Manhattan grid fallback:", e);
+        }
+    }
+
     tick(dt) {
         if(!this.db.hq) return;
         let moneyChanged = false;
@@ -236,6 +281,9 @@ export class GameEngine {
                 };
                 driver.state = 'FETCHING';
                 this.forceUIRedraw = true;
+
+                // Load real road geometry from OSRM API asynchronously
+                this.loadRealRoute(driver.id);
             }
             else if (driver.state === 'FETCHING' || driver.state === 'DRIVING') {
                 if(driver.currentTrip && driver.currentTrip.path) {
